@@ -77,9 +77,17 @@ describe('XTTSClient - Connection Management', () => {
 
       await connectPromise;
 
-      // Now should send connect
+      // Now should send connect with default audio format
       expect(mockWebSocket.send).toHaveBeenCalledWith(
-        JSON.stringify({ action: 'connect', voice: 'emma' })
+        JSON.stringify({ 
+          action: 'connect', 
+          voice: 'emma',
+          audioFormat: {
+            format: 'mp3',
+            sampleRate: 32000,
+            bitrate: 128000
+          }
+        })
       );
     });
 

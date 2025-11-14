@@ -25,6 +25,7 @@ const COMPONENT = 'ProtocolTranslator';
 export class ProtocolTranslator {
   private voiceMapper: VoiceMapper;
   private errorSanitizer: ErrorSanitizer;
+  private currentAudioFormat: 'mp3' | 'pcm' | 'wav' = 'mp3';
 
   constructor(voiceMapper: VoiceMapper) {
     this.voiceMapper = voiceMapper;
@@ -45,6 +46,18 @@ export class ProtocolTranslator {
       case 'connect':
         // Map friendly voice name to Minimax voice_id
         const voiceId = this.voiceMapper.getMinimaxVoiceId(message.voice);
+        
+        // Use client-specified audio format or defaults
+        const audioSetting = message.audioFormat ? {
+          sample_rate: message.audioFormat.sampleRate || DEFAULT_AUDIO_SETTING.sample_rate,
+          bitrate: message.audioFormat.bitrate || DEFAULT_AUDIO_SETTING.bitrate,
+          format: message.audioFormat.format || DEFAULT_AUDIO_SETTING.format,
+          channel: DEFAULT_AUDIO_SETTING.channel,
+        } : DEFAULT_AUDIO_SETTING;
+        
+        // Store the current audio format for use in response handling
+        this.currentAudioFormat = audioSetting.format;
+        
         result = {
           event: 'task_start',
           model: 'speech-2.5-turbo-preview',
@@ -52,7 +65,7 @@ export class ProtocolTranslator {
             voice_id: voiceId,
             ...DEFAULT_VOICE_SETTING_BASE,
           },
-          audio_setting: DEFAULT_AUDIO_SETTING,
+          audio_setting: audioSetting,
         };
         break;
 
@@ -69,6 +82,25 @@ export class ProtocolTranslator {
       case 'disconnect':
         result = {
           event: 'task_finish',
+        };
+        break;
+
+      case 'stream':
+        // For streaming mode, text is sent via task_continue
+        if (!message.text) {
+          throw new Error('Text is required for stream action');
+        }
+        result = {
+          event: 'task_continue',
+          text: message.text,
+        };
+        break;
+
+      case 'flush':
+        // Flush sends empty text or space to force synthesis
+        result = {
+          event: 'task_continue',
+          text: message.text || ' ',
         };
         break;
 
@@ -99,10 +131,32 @@ export class ProtocolTranslator {
     switch (message.event) {
       case 'data':
       case 'task_continued':
-        // Extract hex-encoded audio and convert to Buffer, then to base64 for client
+        // Check if message has data field
+        if (!message.data || !message.data.audio) {
+          log.warn('Received audio event without audio data', COMPONENT, {
+            event: message.event,
+            hasData: !!message.data,
+            hasAudio: !!message.data?.audio
+          });
+          return null as any; // Ignore messages without audio data
+        }
+        
+        // Extract audio data based on format
         const audioHex = message.data.audio;
-        const audioBuffer = audioHex ? Buffer.from(audioHex, 'hex') : Buffer.alloc(0);
-        const audioBase64 = audioBuffer.toString('base64');
+        let audioBuffer: Buffer;
+        let audioBase64: string;
+        
+        // Check if we're dealing with PCM or MP3 format
+        // PCM data from Minimax might come as raw binary or hex
+        if (this.currentAudioFormat === 'pcm') {
+          // For PCM, the data is typically raw binary
+          audioBuffer = audioHex ? Buffer.from(audioHex, 'hex') : Buffer.alloc(0);
+          audioBase64 = audioBuffer.toString('base64');
+        } else {
+          // For MP3, convert hex to buffer then to base64
+          audioBuffer = audioHex ? Buffer.from(audioHex, 'hex') : Buffer.alloc(0);
+          audioBase64 = audioBuffer.toString('base64');
+        }
 
         // Check is_final at top level or in data
         const isFinal = message.is_final ?? message.data.is_final ?? false;
@@ -157,7 +211,12 @@ export class ProtocolTranslator {
         break;
 
       default:
-        throw new Error(`Unknown Minimax event: ${(message as MinimaxServerMessage).event}`);
+        // Ignore informational events
+        const event = (message as any).event;
+        if (event === 'connected_success' || event === 'task_started' || event === 'task_finished') {
+          return null as any; // These are handled elsewhere
+        }
+        throw new Error(`Unknown Minimax event: ${event}`);
     }
 
     const elapsed = performance.now() - startTime;

@@ -88,6 +88,11 @@ export class XTTSClient extends EventEmitter {
       voice: config.voice,
       connectionTimeout: config.connectionTimeout ?? 10000,
       autoReconnect: config.autoReconnect ?? false,
+      audioFormat: config.audioFormat ?? {
+        format: 'mp3',
+        sampleRate: 32000,
+        bitrate: 128000,
+      },
     };
   }
 
@@ -613,10 +618,15 @@ export class XTTSClient extends EventEmitter {
         const message = JSON.parse(data.toString());
         if (message.type === 'ready') {
           // Server is ready, now send connect message with voice configuration
-          const connectMessage = {
+          const connectMessage: any = {
             action: 'connect',
             voice: this.config.voice,
           };
+          
+          // Include audio format if specified
+          if (this.config.audioFormat) {
+            connectMessage.audioFormat = this.config.audioFormat;
+          }
 
           this.ws!.send(JSON.stringify(connectMessage));
 
@@ -987,6 +997,64 @@ export class XTTSClient extends EventEmitter {
       return ErrorCategory.SERVER;
     }
     return ErrorCategory.SERVER;
+  }
+
+  /**
+   * Send text for streaming synthesis
+   * 
+   * Use this method for low-latency, incremental text streaming.
+   * Text is sent immediately without buffering, allowing real-time synthesis.
+   * 
+   * @param text - Text to synthesize
+   * @param flush - Force flush any buffered text on server
+   * @throws {Error} If not connected
+   * 
+   * @example
+   * ```typescript
+   * // Stream text word by word
+   * client.sendText('Hello ');
+   * client.sendText('world ');
+   * client.sendText('!', true); // Flush on punctuation
+   * ```
+   */
+  public sendText(text: string, flush: boolean = false): void {
+    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error('Not connected to server. Call connect() first.');
+    }
+
+    const message = {
+      action: flush ? 'flush' : 'stream',
+      voice: this.config.voice,
+      text: text,
+      mode: 'stream'
+    };
+
+    this.ws.send(JSON.stringify(message));
+  }
+
+  /**
+   * Enable streaming mode
+   * 
+   * Call this after connecting to switch to streaming mode.
+   * In streaming mode, use sendText() for low-latency synthesis.
+   * 
+   * @throws {Error} If not connected
+   */
+  public enableStreamingMode(): void {
+    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error('Not connected to server. Call connect() first.');
+    }
+
+    // Send connect with streaming mode
+    const message = {
+      action: 'connect',
+      voice: this.config.voice,
+      mode: 'stream',
+      audioFormat: this.config.audioFormat
+    };
+
+    this.ws.send(JSON.stringify(message));
+    this.emit('streamingEnabled');
   }
 
   /**

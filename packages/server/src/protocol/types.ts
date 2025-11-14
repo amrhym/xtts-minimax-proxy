@@ -5,13 +5,19 @@
  * interface for TTS operations without exposing provider details.
  */
 
-export type ClientAction = 'connect' | 'speak' | 'disconnect';
+export type ClientAction = 'connect' | 'speak' | 'disconnect' | 'stream' | 'flush';
 
 export interface ClientMessage {
   action: ClientAction;
   voice: string;        // Friendly name like "fahd"
   text?: string;        // Required for 'speak', optional otherwise
   requestId?: string;   // Optional correlation ID
+  audioFormat?: {
+    format?: 'mp3' | 'pcm';
+    sampleRate?: 8000 | 16000 | 32000;
+    bitrate?: 64000 | 128000;
+  };
+  mode?: 'single' | 'stream'; // Streaming mode for continuous synthesis
 }
 
 export type ClientResponseType = 'ready' | 'audio' | 'complete' | 'error';

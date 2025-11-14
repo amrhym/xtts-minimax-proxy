@@ -65,6 +65,29 @@ export interface XTTSClientConfig {
    * @default false
    */
   autoReconnect?: boolean;
+
+  /**
+   * Optional audio format settings
+   */
+  audioFormat?: {
+    /**
+     * Audio format: 'mp3' or 'pcm'
+     * @default 'mp3'
+     */
+    format?: 'mp3' | 'pcm';
+    
+    /**
+     * Sample rate: 8000, 16000, or 32000 Hz
+     * @default 32000 for mp3, 16000 for pcm
+     */
+    sampleRate?: 8000 | 16000 | 32000;
+    
+    /**
+     * Bitrate: 64000 or 128000 bps
+     * @default 128000
+     */
+    bitrate?: 64000 | 128000;
+  };
 }
 
 /**
@@ -178,6 +201,11 @@ export interface XTTSClientEvents {
    * Emitted when an error occurs
    */
   error: (error: ErrorData) => void;
+
+  /**
+   * Emitted when streaming mode is enabled
+   */
+  streamingEnabled: () => void;
 }
 
 /**

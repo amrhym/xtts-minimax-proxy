@@ -1,0 +1,157 @@
+# Server Streaming Mode Update
+
+This patch adds streaming mode support to the server message handler.
+
+## Key Changes:
+
+1. **Handle streaming mode in connect action**
+   - Create persistent Minimax connection for streaming sessions
+   - Store session in StreamingSessionManager
+
+2. **Handle stream and flush actions**
+   - Use existing session from StreamingSessionManager
+   - Buffer text and auto-flush on punctuation
+   - Send incremental text to Minimax
+
+3. **Keep-alive mechanism**
+   - Send periodic spaces to maintain connection
+
+## Implementation in server.ts message handler:
+
+```typescript
+// In the ws.on('message') handler, after parsing clientMessage:
+
+// Check if this is a streaming mode request
+if (clientMessage.mode === 'stream' || clientMessage.action === 'stream' || clientMessage.action === 'flush') {
+  // Handle streaming mode
+  handleStreamingMode(clientId, ws, clientMessage, streamMgr, translator, voiceMapper, serverConfig);
+  return;
+}
+
+// Regular mode continues as before...
+```
+
+## New handleStreamingMode function:
+
+```typescript
+const handleStreamingMode = async (
+  clientId: string,
+  ws: WebSocket,
+  message: ClientMessage,
+  streamMgr: StreamingSessionManager,
+  translator: ProtocolTranslator,
+  voiceMapper: VoiceMapper,
+  config: ServerConfig
+) => {
+  try {
+    switch (message.action) {
+      case 'connect':
+        // Create new streaming session
+        if (message.mode !== 'stream') return;
+        
+        // Create Minimax WebSocket for streaming
+        const minimaxUrl = `${config.minimaxUrl}?Authorization=Bearer%20${config.minimaxApiKey}`;
+        const minimaxWs = new WebSocket(minimaxUrl);
+        
+        // Get voice ID
+        const voiceId = voiceMapper.getMinimaxVoiceId(message.voice);
+        
+        // Get audio format
+        const audioSetting = message.audioFormat ? {
+          sample_rate: message.audioFormat.sampleRate || 32000,
+          bitrate: message.audioFormat.bitrate || 128000,
+          format: message.audioFormat.format || 'mp3',
+          channel: 1,
+        } : DEFAULT_AUDIO_SETTING;
+        
+        minimaxWs.on('open', () => {
+          // Send task_start
+          const startMessage = {
+            event: 'task_start',
+            model: 'speech-2.5-turbo-preview',
+            voice_setting: {
+              voice_id: voiceId,
+              speed: 1.0,
+              vol: 1.0,
+              pitch: 0,
+            },
+            audio_setting: audioSetting,
+          };
+          
+          minimaxWs.send(JSON.stringify(startMessage));
+          
+          // Create session
+          streamMgr.createSession(clientId, minimaxWs, voiceId, audioSetting);
+          
+          // Send ready to client
+          ws.send(JSON.stringify({
+            type: 'ready',
+            data: { message: 'Streaming mode enabled' }
+          }));
+          
+          // Start keep-alive
+          const keepAliveInterval = setInterval(() => {
+            streamMgr.sendKeepAlive(clientId);
+          }, 10000);
+          
+          // Store interval for cleanup
+          ws.on('close', () => {
+            clearInterval(keepAliveInterval);
+            streamMgr.closeSession(clientId);
+          });
+        });
+        
+        minimaxWs.on('message', (data) => {
+          // Forward audio to client
+          const minimaxMessage = JSON.parse(data.toString());
+          const clientResponse = translator.translateFromMinimax(minimaxMessage);
+          ws.send(JSON.stringify(clientResponse));
+        });
+        
+        minimaxWs.on('error', (error) => {
+          log.error('Minimax streaming error', COMPONENT, { clientId, error });
+          ws.send(JSON.stringify({
+            type: 'error',
+            data: { code: 500, message: 'Streaming error' }
+          }));
+        });
+        
+        break;
+        
+      case 'stream':
+        // Buffer text for streaming
+        const session = streamMgr.getSession(clientId);
+        if (!session) {
+          throw new Error('No streaming session found');
+        }
+        streamMgr.bufferText(clientId, message.text || '');
+        break;
+        
+      case 'flush':
+        // Force flush buffered text
+        streamMgr.flushBuffer(clientId);
+        break;
+    }
+  } catch (error) {
+    log.error('Streaming mode error', COMPONENT, {
+      clientId,
+      error: (error as Error).message
+    });
+    
+    ws.send(JSON.stringify({
+      type: 'error',
+      data: {
+        code: 500,
+        message: 'Streaming error'
+      }
+    }));
+  }
+};
+```
+
+This implementation provides:
+- Single persistent connection per client
+- Incremental text streaming
+- Auto-flush on punctuation
+- Keep-alive mechanism
+- Low-latency audio delivery

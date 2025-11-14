@@ -16,11 +16,13 @@ import { VoiceMapper } from './voice/VoiceMapper';
 import { ResponseSanitizer } from './response/ResponseSanitizer';
 import { ConnectionManager, ConnectionInfo } from './connection/ConnectionManager';
 import { ClientMessage } from './protocol/types';
+import { StreamingSessionManager } from './streaming/StreamingSessionManager';
 
 const COMPONENT = 'Server';
 
 // Module-level connection manager (set during server start)
 let connectionManager: ConnectionManager | null = null;
+let streamingSessionManager: StreamingSessionManager | null = null;
 
 /**
  * Generate unique client ID
@@ -241,6 +243,10 @@ export const startServer = async (config?: ServerConfig): Promise<WebSocketServe
     // Initialize connection manager
     const connMgr = new ConnectionManager(serverConfig.maxConnections);
     connectionManager = connMgr; // Store for shutdown
+    
+    // Initialize streaming session manager
+    const streamMgr = new StreamingSessionManager();
+    streamingSessionManager = streamMgr; // Store for shutdown
 
     // Create WebSocket server
     const wss = new WebSocketServer({
@@ -353,7 +359,7 @@ export const startServer = async (config?: ServerConfig): Promise<WebSocketServe
       }
 
       // Handle messages from client
-      ws.on('message', (data: Buffer) => {
+      ws.on('message', async (data: Buffer) => {
         try {
           // Parse client message first for logging
           const clientMessage: ClientMessage = JSON.parse(data.toString());
@@ -376,7 +382,15 @@ export const startServer = async (config?: ServerConfig): Promise<WebSocketServe
             clientId,
             action: clientMessage.action,
             hasText: Boolean(clientMessage.text),
+            mode: clientMessage.mode,
           });
+
+          // Check if this is a streaming mode request
+          if (clientMessage.mode === 'stream' || clientMessage.action === 'stream' || clientMessage.action === 'flush') {
+            // Handle streaming mode
+            await handleStreamingMode(clientId, ws, clientMessage, streamMgr, translator, voiceMapper, serverConfig);
+            return;
+          }
 
           // Store requestId for correlation
           if (clientMessage.requestId) {
@@ -453,6 +467,154 @@ export const startServer = async (config?: ServerConfig): Promise<WebSocketServe
 };
 
 /**
+ * Handle streaming mode messages
+ */
+const handleStreamingMode = async (
+  clientId: string,
+  ws: WebSocket,
+  message: ClientMessage,
+  streamMgr: StreamingSessionManager,
+  translator: ProtocolTranslator,
+  voiceMapper: VoiceMapper,
+  config: ServerConfig
+): Promise<void> => {
+  try {
+    switch (message.action) {
+      case 'connect':
+        // Create new streaming session
+        if (message.mode !== 'stream') return;
+        
+        // Create Minimax WebSocket for streaming
+        const minimaxUrl = `wss://api.minimax.io/ws/v1/t2a_v2?GroupId=${config.minimax.groupId}`;
+        const minimaxWs = new WebSocket(minimaxUrl, {
+          headers: {
+            'Authorization': `Bearer ${config.minimax.apiKey}`
+          }
+        });
+        
+        // Increase max listeners to prevent memory leak warnings
+        minimaxWs.setMaxListeners(20);
+        
+        // Get voice ID
+        const voiceId = voiceMapper.getMinimaxVoiceId(message.voice);
+        
+        // Get audio format
+        const audioSetting = message.audioFormat ? {
+          sample_rate: message.audioFormat.sampleRate || 32000,
+          bitrate: message.audioFormat.bitrate || 128000,
+          format: message.audioFormat.format || 'mp3',
+          channel: 1 as 1 | 2,
+        } : {
+          sample_rate: 32000,
+          bitrate: 128000,
+          format: 'mp3' as 'mp3' | 'pcm' | 'wav',
+          channel: 1 as 1 | 2,
+        };
+        
+        minimaxWs.on('open', () => {
+          // Send task_start
+          const startMessage = {
+            event: 'task_start',
+            model: 'speech-2.5-turbo-preview',
+            voice_setting: {
+              voice_id: voiceId,
+              speed: 1.0,
+              vol: 1.0,
+              pitch: 0,
+            },
+            audio_setting: audioSetting,
+          };
+          
+          minimaxWs.send(JSON.stringify(startMessage));
+          
+          // Create session
+          streamMgr.createSession(clientId, minimaxWs, voiceId, audioSetting);
+          
+          // Send ready to client
+          ws.send(JSON.stringify({
+            type: 'ready',
+            data: { message: 'Streaming mode enabled' }
+          }));
+          
+          // Start keep-alive
+          const keepAliveInterval = setInterval(() => {
+            streamMgr.sendKeepAlive(clientId);
+          }, 10000);
+          
+          // Store interval for cleanup - use once to avoid memory leak
+          const cleanupHandler = () => {
+            clearInterval(keepAliveInterval);
+            streamMgr.closeSession(clientId);
+          };
+          ws.once('close', cleanupHandler);
+          minimaxWs.once('close', () => {
+            ws.off('close', cleanupHandler);
+          });
+        });
+        
+        minimaxWs.on('message', (data) => {
+          // Forward audio to client
+          try {
+            const minimaxMessage = JSON.parse(data.toString());
+            const clientResponse = translator.translateFromMinimax(minimaxMessage);
+            
+            // Only send if we have a valid response (ignore informational events)
+            if (clientResponse) {
+              ws.send(JSON.stringify(clientResponse));
+            }
+          } catch (error) {
+            log.error('Error processing Minimax streaming message', COMPONENT, {
+              clientId,
+              error: (error as Error).message
+            });
+          }
+        });
+        
+        minimaxWs.on('error', (error) => {
+          log.error('Minimax streaming error', COMPONENT, { clientId, error });
+          ws.send(JSON.stringify({
+            type: 'error',
+            data: { code: 500, message: 'Streaming error' }
+          }));
+        });
+        
+        minimaxWs.on('close', () => {
+          streamMgr.closeSession(clientId);
+        });
+        
+        break;
+        
+      case 'stream':
+        // Buffer text for streaming
+        const session = streamMgr.getSession(clientId);
+        if (!session) {
+          throw new Error('No streaming session found');
+        }
+        streamMgr.bufferText(clientId, message.text || '');
+        break;
+        
+      case 'flush':
+        // Force flush buffered text
+        streamMgr.flushBuffer(clientId);
+        break;
+    }
+  } catch (error) {
+    log.error('Streaming mode error', COMPONENT, {
+      clientId,
+      error: (error as Error).message
+    });
+    
+    ws.send(JSON.stringify({
+      type: 'error',
+      data: {
+        code: 500,
+        message: 'Streaming error'
+      }
+    }));
+  }
+};
+
+/**
  * Graceful shutdown handler
  */
 export const shutdown = async (wss: WebSocketServer): Promise<void> => {
@@ -464,6 +626,11 @@ export const shutdown = async (wss: WebSocketServer): Promise<void> => {
   // Close all connections via ConnectionManager
   if (connectionManager) {
     await connectionManager.shutdown();
+  }
+  
+  // Shutdown streaming sessions
+  if (streamingSessionManager) {
+    streamingSessionManager.shutdown();
   }
 
   // Close the WebSocket server

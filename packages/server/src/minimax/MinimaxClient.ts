@@ -56,6 +56,9 @@ export class MinimaxClient {
             Authorization: `Bearer ${this.config.apiKey}`,
           },
         });
+        
+        // Increase max listeners to prevent memory leak warnings
+        this.ws.setMaxListeners(20);
 
         // Connection opened
         this.ws.on('open', () => {
